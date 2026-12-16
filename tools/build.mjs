@@ -10,7 +10,7 @@
 // Each package also carries the two-tone style (icons-duotone/) under a duotone/ path, and the
 // line style (icons-line/) under a line/ path.
 //
-//   node tools/build.mjs [--only core,react,vue,svelte,solid,static,swift,site]
+//   node tools/build.mjs [--only core,react,vue,svelte,solid,static,swift,go,site]
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -20,12 +20,13 @@ import { validate } from './validate.mjs';
 import { renderInner, renderSVG } from '../packages/core/src/render.js';
 import { duoMarkup } from '../packages/core/src/duotone.js';
 import { lineStill } from '../packages/core/src/line.js';
+import { writeGo } from '../packages/go/catalog/build.mjs';
 import { writeSwift } from './swift.mjs';
 import { swiftRuntime } from './swift-runtime.mjs';
 
 const args = process.argv.slice(2);
 const opt = (n) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : undefined; };
-const targets = new Set((opt('--only') || 'core,react,vue,svelte,solid,static,swift,site').split(','));
+const targets = new Set((opt('--only') || 'core,react,vue,svelte,solid,static,swift,go,site').split(','));
 const t0 = Date.now();
 
 // --lenient builds what it can and lists what it left out, for local work in progress.
@@ -311,6 +312,12 @@ if (targets.has('static')) {
   write(path.join(pkg, 'icons.json'), JSON.stringify(meta));
   write(path.join(pkg, 'categories.json'), JSON.stringify(publicCategories));
   console.log(`kubai-icons-static → packages/static (svg/, svg-soft/, svg-duotone/, svg-duotone-mono/, svg-line/)`);
+}
+
+// ---------- Go catalog ----------
+if (targets.has('go')) {
+  await writeGo({ root, icons, badges, duo, line: lineIcons, version });
+  console.log('Kubai Icons for Go → packages/go/catalog');
 }
 
 // ---------- KubaiIcons (Swift) ----------

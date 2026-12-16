@@ -34,11 +34,11 @@ jobs:
         with:
           go-version: stable
           cache: false
-      - name: Check Go Line icons against the web runtime
+      - name: Check Go icon generation, motion and Swift name parity
         working-directory: packages/go
         run: |
           go generate ./...
-          git diff --exit-code -- icons.go icons_test.go
+          git diff --exit-code -- icons.go icons_test.go catalog/*.gz
           KUBAI_REFERENCE=1 go test -count=1 ./...
       - name: Build the site
         run: npm run build -w site

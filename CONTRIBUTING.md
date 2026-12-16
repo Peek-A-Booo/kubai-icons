@@ -29,7 +29,7 @@ Rules for library pull requests:
 
 ### The Go package
 
-After `npm ci`, run `cd packages/go && go generate ./... && KUBAI_REFERENCE=1 go test -count=1 ./...` with Go 1.22 or later. Commit the regenerated Go files with changes to the selected Line icons. See [the package guide](packages/go/README.md) for the optional MyGo example.
+Run `npm ci` and `npm run build` at the root. With Go 1.22 or newer, run `cd packages/go && go generate ./... && KUBAI_REFERENCE=1 go test -count=1 ./...`. Commit updated `catalog/*.gz` resources and any changes to the generated Line constructors. The tests compare catalog names with the Swift build and sample motion against the web controllers. See [the Go guide](packages/go/README.md) for the separate MyGo example.
 
 ### The Swift package
 
