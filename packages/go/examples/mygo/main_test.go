@@ -45,3 +45,35 @@ func TestProductSizes(t *testing.T) {
 		}
 	}
 }
+
+func TestPlayback(t *testing.T) {
+	icon := kubai.Copy()
+	button := item{label: "Copy", icon: icon, idle: ui.MustParseSVG([]byte(icon.SVG()))}
+	view := ui.NewTester(button.draw, 82, 84)
+	view.Move(81, 83)
+	view.Advance(time.Second)
+	idle := bytes.Clone(view.Image().Pix)
+	view.Move(40, 40)
+	view.ClickAt(40, 40)
+	view.Advance(170 * time.Millisecond)
+	if bytes.Equal(idle, view.Image().Pix) {
+		t.Fatal("no motion on click")
+	}
+	view.Advance(time.Second)
+	if !bytes.Equal(idle, view.Image().Pix) {
+		t.Fatal("did not reset")
+	}
+	view.Move(120, 120)
+	view.Move(40, 40)
+	view.Advance(170 * time.Millisecond)
+	if bytes.Equal(idle, view.Image().Pix) {
+		t.Fatal("no motion on hover")
+	}
+	view.Advance(time.Second)
+	view.SetPreferences(ui.Preferences{ReduceMotion: true})
+	view.ClickAt(40, 40)
+	view.Advance(170 * time.Millisecond)
+	if !bytes.Equal(idle, view.Image().Pix) {
+		t.Fatal("unexpected motion with reduced motion")
+	}
+}
