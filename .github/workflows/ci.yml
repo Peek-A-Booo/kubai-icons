@@ -30,6 +30,16 @@ jobs:
         run: npm run build
       - name: Test
         run: npm test
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+      - name: Check Go Line icons against the web runtime
+        working-directory: packages/go
+        run: |
+          go generate ./...
+          git diff --exit-code -- icons.go icons_test.go
+          KUBAI_REFERENCE=1 go test -count=1 ./...
       - name: Build the site
         run: npm run build -w site
       - name: Check package contents

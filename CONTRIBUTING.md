@@ -27,6 +27,10 @@ Rules for library pull requests:
 6. **Show it.** Attach `sheet.png`, `frames.png`, `sizes.png` and `variants.png` from `tools/check.mjs`. CI renders the icons you touched again and uploads the sheets.
 7. **Add a changeset** (`npx changeset`) for any change to a published package: a new icon is a minor change, a redraw a patch, a rename or removal a major one.
 
+### The Go package
+
+After `npm ci`, run `cd packages/go && go generate ./... && KUBAI_REFERENCE=1 go test -count=1 ./...` with Go 1.22 or later. Commit the regenerated Go files with changes to the selected Line icons. See [the package guide](packages/go/README.md) for the optional MyGo example.
+
 ### The Swift package
 
 `packages/swift` draws the same icons natively in SwiftUI. Its icon data comes from the build, and its tests replay the web runtime's motion frame by frame, so a change to an icon or to the motion code can break them. CI runs them on macOS. To run them yourself you need Xcode and Chrome:
