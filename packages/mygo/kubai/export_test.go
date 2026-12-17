@@ -9,8 +9,10 @@ import (
 
 // Frame draws the icon at hover progress v (0 to 1) on its way in, size DIPs square, for tests that compare poses.
 func (ic *Icon) Frame(c *ui.Context, o Options, size float32, v float64) {
-	at := &motion{from: v, to: v}
-	ui.Box(c).Size(size, size).Draw(ic.painter(ic.paint(o), at, nil, false, !o.NoShadow))
+	p := ic.paint(o)
+	view := motionView{}
+	view.markup = ic.projected(newFrameKey(p, v, 0, false))
+	ui.Box(c).Size(size, size).Draw(view.painter(p, !o.NoShadow))
 }
 
 // Pose renders the icon at hover progress v and toggle progress a, on its way out (back to rest) or in.

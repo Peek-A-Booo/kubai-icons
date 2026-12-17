@@ -49,6 +49,16 @@ node packages/go/generate.mjs                      # both packages; --target myg
 (cd packages/nsgo && go test ./...)
 ```
 
+For Layered icons, run `npm ci` first. The generator uses Acorn and downloads the Movo compiler through Go using the version pinned in each module. Keep both module versions and the checks in `packages/go/motion.mjs` and `packages/go/motion/replay.mjs` in sync. The compiler supports a subset of JavaScript. If a new animation fails to compile or bind, check the unsupported expression or attribute before regenerating. The Go applications execute the resulting programs without a JavaScript runtime.
+
+After changing Layered motion or the shared adapter, check the bindings and replay Web controller events against both Go packages. The full catalog audit also needs Python 3.
+
+```bash
+node --test packages/go/motion/*.test.mjs
+node packages/go/motion/replay.mjs
+python3 packages/go/motion/audit.py --interruptions
+```
+
 For the line and two-tone icons, edit the shared motion code in `packages/go/flat` and the generator in `packages/go/flat.mjs`. NSGo draws no masks, so for it the generator turns each mask shape into a cut that `packages/go/flat/cut.go` draws as clip paths on every frame. The generated copies live in each module’s `internal/flat` alongside its hand-written `view.go`. Go CI records the web motion once and compares both modules against it. To run the same line and two-tone checks locally, use the Swift reference generator with Chrome installed:
 
 ```bash

@@ -4,15 +4,17 @@
 //
 // Written by houko (小莫) for Kubai Icons for MyGo (github.com/yldm-tech/mygo-kubai-icons, MIT) and moved here with the package.
 //
-// Each icon is rendered by the library's own renderInner() at keyframes along its hover motion, so the geometry every icon's draw() computes is reproduced exactly at those keyframes. Keyframes are placed adaptively: an interval is split until straight interpolation of its numbers stays within TOL canvas units of what draw() gives. The Go runtime interpolates between them, fills in the colours and hands the markup to the toolkit's SVG renderer.
-//
+// Layered uses compressed family layouts and individually linked Movo programs.
 // NSGo does not draw masks either: for NSGo the masks become clip paths (masks.mjs).
 //
 // Neither MyGo nor NSGo draws SVG filters, so the markup leaves them out. The inner highlight becomes bands of white under masks (highlight.mjs). The drop shadow the Go side casts itself: the markup is split into layers at the parts that cast it (layers.mjs), and the runtime draws them in order with each shadowed layer's shadow under it, in MyGo from the layer's pixels and in NSGo with the canvas's shadow. MyGo does not draw SVG text either, so for MyGo each <text> becomes glyph outlines from glyphs.json; NSGo draws text with the platform's text engine and keeps it.
 //
 // The framework-free part of the runtime, packages/go/shared, is copied into each package as *_gen.go files.
 
+import { inferBindings, programs, selected, geometry } from './motion.mjs';
 import { flatFiles } from './flat.mjs';
+import { createHash } from 'node:crypto';
+import { createInterface } from "node:readline";
 import fs from 'node:fs';
 import zlib from 'node:zlib';
 import path from 'node:path';
@@ -21,9 +23,6 @@ import { masksToClips } from './masks.mjs';
 import { highlightsToMasks } from './highlight.mjs';
 import { layerMarkup } from './layers.mjs';
 
-const TOL = 0.04;
-const MIN_DEPTH = 2;
-const MAX_DEPTH = 7;
 const PHASE = Symbol.for('kubai-icons.phase');
 
 const args = process.argv.slice(2);
@@ -47,6 +46,7 @@ for (const t of targetNames) if (!TARGETS[t]) throw new Error(`unknown --target 
 const load = async (rel) => (await import(pathToFileURL(path.join(upstream, rel)).href));
 const { lineMarkup, LINE_VARIANTS } = await load('packages/core/src/line.js');
 const { duoMarkup } = await load('packages/core/src/duotone.js');
+const { interp } = await load('packages/core/src/motion.js');
 const { renderInner, parse, serialize } = await load('packages/core/src/render.js');
 const { withBadge, withSlash, BADGE_TONE } = await load('packages/core/src/compose.js');
 const pkg = JSON.parse(fs.readFileSync(path.join(upstream, 'packages/core/package.json'), 'utf8'));
@@ -80,10 +80,10 @@ const walk = (node, fn) => {
 // MyGo does not draw SVG text: each <text> becomes a path of glyph outlines from glyphs.json, in its place and with its other attributes.
 const glyphs = JSON.parse(fs.readFileSync(new URL('./glyphs.json', import.meta.url), 'utf8'));
 const TEXT_ONLY = new Set(['x', 'y', 'text-anchor', 'font-size', 'font-weight', 'font-family']);
-function textToPath(node) {
+function textToPath(node, glyph) {
   node.children = node.children.map((el) => {
     if (typeof el === 'string') return el;
-    if (el.tag !== 'text') { textToPath(el); return el; }
+    if (el.tag !== 'text') { textToPath(el, glyph); return el; }
     const str = el.children.filter((c) => typeof c === 'string').join('');
     const size = +(el.getAttribute('font-size') || 16), k = size / 1000;
     const chars = [...str].map((ch) => {
@@ -95,12 +95,17 @@ function textToPath(node) {
     const anchor = el.getAttribute('text-anchor');
     let pen = +(el.getAttribute('x') || 0) - (anchor === 'middle' ? width / 2 : anchor === 'end' ? width : 0);
     const y = +(el.getAttribute('y') || 0);
-    let d = '';
+    let d = '', template = '';
+    const name = el.getAttribute('data-n');
     for (const g of chars) {
       const x0 = pen;
+      // Retain the unrounded glyph offsets when the baseline is animated.
+      if (glyph && name) template += g.d.replace(/(-?[\d.]+) (-?[\d.]+)/g,
+        (_, gx, gy) => `${f3(x0 + gx * k)} @${name}.y:glyph:${gy * k}@`);
       d += g.d.replace(/(-?[\d.]+) (-?[\d.]+)/g, (_, gx, gy) => `${f3(x0 + gx * k)} ${f3(y + gy * k)}`);
       pen += g.advance * k;
     }
+    if (template) glyph(name + '.y', template);
     el.tag = 'path';
     el.children = [];
     for (const a of TEXT_ONLY) el.removeAttribute(a);
@@ -122,14 +127,44 @@ const make = (tag, attrs, children) => {
 // Marks the groups that cast the drop shadow, for layerMarkup.
 const SHADOWED = 'data-shadow';
 
-function frame(def, v, active, out) {
+// Perturb after closeSeams establishes the topology. Propagate the same
+// dependencies as the Web controller before applying toolkit transforms.
+function probeField(tree, key) {
+  const [name, attr] = key.split('.');
+  const nodes = [];
+  walk(tree, el => nodes.push(el));
+  const el = nodes.find(node => node.getAttribute('data-n') === name);
+  const before = el?.getAttribute(attr);
+  if (!before) throw Error('cannot probe ' + key);
+  const perturb = x => String(+(+x + .125).toFixed(3));
+  const changed = attr === 'd' ? before.replace(/M(-?[\d.]+)/g, (_, x) => 'M' + perturb(x))
+    : before.replace(/-?\d+(?:\.\d+)?/, perturb);
+  el.setAttribute(attr, changed);
+  const over = el.getAttribute('data-over');
+  if (over && (attr === 'd' || attr === 'transform')) {
+    for (const node of nodes) if (node.getAttribute('data-under') === over) node.setAttribute(attr, changed);
+  }
+  const id = el.getAttribute('mask')?.slice(5, -1);
+  if (attr === 'd' && id) {
+    const mask = nodes.find(node => node.tag === 'mask' && node.getAttribute('id') === id);
+    const path = mask?.children.find(node => node.tag === 'path');
+    if (path?.getAttribute('d') === before) path.setAttribute('d', changed);
+  }
+}
+
+function frame(def, v, active, out, fields, probe, glyph) {
   globalThis[PHASE] = out ? { out: true, e: 1 - v } : { out: false, e: v };
   try {
-    const rendered = parse(renderInner(def, { k: 'K', progress: v, state: active ? { active: true } : {}, paint: 'template', names: false }));
+    const rendered = parse(renderInner(def, { k: 'K', progress: v, state: active ? { active: true } : {}, paint: 'template', names: Boolean(fields) }));
+    if (probe) probeField(rendered, probe);
+    if (fields) walk(rendered, fields);
     highlightsToMasks(rendered, make, 'K');
-    if (glyphText) textToPath(rendered);
+    if (glyphText) textToPath(rendered, glyph);
     if (clipMasks && masksToClips(rendered, make).length) unmasked.add(def.name);
     walk(rendered, (el) => {
+      if (fields) {
+        for (const key of ['data-n', 'data-under', 'data-over']) el.removeAttribute(key);
+      }
       if (/^url\(#sh-/.test(el.getAttribute('filter') || '')) el.setAttribute(SHADOWED, '');
       el.removeAttribute('filter');
       if (glyphText) el.removeAttribute('font-family');
@@ -140,140 +175,6 @@ function frame(def, v, active, out) {
     globalThis[PHASE] = undefined;
   }
 }
-
-// ---------- Splitting markup into fixed text and moving numbers ----------
-const NUMERIC = new Set(['d', 'transform', 'x', 'y', 'width', 'height', 'cx', 'cy', 'r', 'rx', 'ry', 'x1', 'y1', 'x2', 'y2', 'opacity', 'fill-opacity', 'stroke-opacity', 'stroke-width', 'stroke-dashoffset', 'stroke-dasharray', 'offset', 'points']);
-const NUM = /-?(?:\d+\.?\d*|\.\d+)(?:e-?\d+)?/gy;
-
-// Splits path data into text and numbers, keeping arc flags in the text: they cannot be interpolated.
-function splitPath(d, text, nums) {
-  let cmd = '', argi = 0, i = 0, lit = '';
-  while (i < d.length) {
-    const ch = d[i];
-    if (/[A-Za-z]/.test(ch)) { cmd = ch.toUpperCase(); argi = 0; lit += ch; i++; continue; }
-    if (/[-.\d]/.test(ch)) {
-      const flag = cmd === 'A' && (argi % 7 === 3 || argi % 7 === 4);
-      let tok = ch;
-      if (!flag) { NUM.lastIndex = i; tok = NUM.exec(d)[0]; }
-      if (flag) lit += tok;
-      else { text.push(lit); lit = ''; nums.push(+tok); }
-      argi++;
-      i += tok.length;
-      continue;
-    }
-    lit += ch;
-    i++;
-  }
-  return lit;
-}
-
-function tokenize(markup) {
-  const text = [], nums = [];
-  let lit = '', last = 0;
-  for (const m of markup.matchAll(/([:\w-]+)="([^"]*)"/g)) {
-    lit += markup.slice(last, m.index);
-    last = m.index + m[0].length;
-    const [, name, value] = m;
-    if (!NUMERIC.has(name)) { lit += m[0]; continue; }
-    lit += `${name}="`;
-    if (name === 'd') {
-      const sub = [];
-      const tail = splitPath(value, sub, nums);
-      if (sub.length) { sub[0] = lit + sub[0]; text.push(...sub); lit = tail; } else lit += tail;
-    } else {
-      let j = 0;
-      for (const n of value.matchAll(/-?(?:\d+\.?\d*|\.\d+)(?:e-?\d+)?/g)) {
-        text.push(lit + value.slice(j, n.index));
-        lit = '';
-        nums.push(+n[0]);
-        j = n.index + n[0].length;
-      }
-      lit += value.slice(j);
-    }
-    lit += '"';
-  }
-  text.push(lit + markup.slice(last));
-  return { text, nums, key: text.join('\u0002') };
-}
-
-// ---------- Adaptive keyframes ----------
-function track(def, active, out) {
-  const cache = new Map();
-  const at = (v) => {
-    const k = +v.toFixed(6);
-    if (!cache.has(k)) cache.set(k, tokenize(frame(def, k, active, out)));
-    return cache.get(k);
-  };
-  const keys = new Set([0, 1]);
-  const fits = (a, b) => {
-    const A = at(a), B = at(b);
-    if (A.key !== B.key) return false;
-    for (const q of [0.25, 0.5, 0.75]) {
-      const m = at(a + (b - a) * q);
-      if (m.key !== A.key) return false;
-      for (let i = 0; i < A.nums.length; i++) if (Math.abs(A.nums[i] + (B.nums[i] - A.nums[i]) * q - m.nums[i]) > TOL) return false;
-    }
-    return true;
-  };
-  const split = (a, b, depth) => {
-    if (depth >= MAX_DEPTH || (depth >= MIN_DEPTH && fits(a, b))) return;
-    const m = +((a + b) / 2).toFixed(6);
-    keys.add(m);
-    split(a, m, depth + 1);
-    split(m, b, depth + 1);
-  };
-  split(0, 1, 0);
-  return [...keys].sort((x, y) => x - y).map((v) => ({ v, ...at(v) }));
-}
-
-const same = (a, b) => a.length === b.length && a.every((k, i) => k.v === b[i].v && k.key === b[i].key && k.nums.every((n, j) => n === b[i].nums[j]));
-
-// ---------- One icon's data ----------
-function build({ def }) {
-  const tracks = [];
-  for (const active of def.tap ? [false, true] : [false]) {
-    const inTrack = track(def, active, false);
-    const outTrack = track(def, active, true);
-    tracks.push({ active, out: false, keys: inTrack });
-    if (!same(inTrack, outTrack)) tracks.push({ active, out: true, keys: outTrack });
-  }
-  // Templates shared by keyframes. Numbers that never move within a template fold into its text, and numbers that always move together, such as a path and the mask cut from it, share one slot.
-  const tpls = new Map();
-  for (const t of tracks) for (const k of t.keys) {
-    if (!tpls.has(k.key)) tpls.set(k.key, { text: k.text, frames: [] });
-    tpls.get(k.key).frames.push(k.nums);
-  }
-  const out = [];
-  for (const tpl of tpls.values()) {
-    const n = tpl.frames[0].length;
-    const slots = [], bySeries = new Map(), refs = [];
-    const text = [tpl.text[0]];
-    for (let i = 0; i < n; i++) {
-      const series = tpl.frames.map((f) => fmt(f[i]));
-      if (series.every((v) => v === series[0])) { text[text.length - 1] += series[0] + tpl.text[i + 1]; continue; }
-      const key = series.join(',');
-      if (!bySeries.has(key)) { bySeries.set(key, slots.length); slots.push(i); }
-      refs.push(bySeries.get(key));
-      text.push(tpl.text[i + 1]);
-    }
-    tpl.index = out.length;
-    tpl.slots = slots;
-    out.push({ text, refs });
-  }
-  return {
-    templates: out,
-    tracks: tracks.map((t) => ({
-      active: t.active,
-      out: t.out,
-      keys: t.keys.map((k) => {
-        const tpl = tpls.get(k.key);
-        return [+fmt(k.v), tpl.index, ...tpl.slots.map((i) => +fmt(k.nums[i]))];
-      })
-    }))
-  };
-}
-
-const fmt = (n) => String(+n.toFixed(3));
 
 // ---------- Go source ----------
 const INITIALISMS = new Set(['api', 'ascii', 'cpu', 'css', 'dns', 'eof', 'faq', 'gps', 'gpu', 'html', 'http', 'https', 'id', 'ip', 'json', 'pdf', 'qr', 'ram', 'rss', 'sql', 'ssh', 'tcp', 'tv', 'ui', 'uri', 'url', 'usb', 'vpn', 'xml', 'ai', 'nfc', 'sms']);
@@ -297,14 +198,30 @@ const goBlob = (buf) => {
 
 // zlib builds differ in the bytes they compress the same data to, from one machine to another. A blob whose data is unchanged keeps the bytes the file already holds, so that generating on any machine changes only the data that changed, and --check compares data, not bytes.
 const BLOB = /^(.*)`\n([A-Za-z0-9+/=\n]+)`/gm;
-const inflate = (b64) => zlib.inflateRawSync(Buffer.from(b64.replace(/\n/g, ''), 'base64'));
-function keepBlobs(file, src) {
+// Share common SVG syntax across families without linking a complete icon.
+function layoutDictionary(families) {
+  const counts = new Map();
+  for (const { members } of families.values()) for (const { data } of members) {
+    for (const [tag] of data.matchAll(/<[^>]+>/g)) {
+      const fragment = tag.replace(/ d="[^"]+"/g, ' d=""');
+      counts.set(fragment, (counts.get(fragment) ?? 0) + 1);
+    }
+  }
+  const tags = [...counts].filter(([, n]) => n >= 32).sort((a, b) => b[1] - a[1]);
+  const bytes = Buffer.from(tags.map(([tag]) => JSON.stringify(tag).slice(1, -1)).join('')).subarray(0, 4096);
+  return Buffer.from(bytes.toString());
+}
+
+const inflate = (b64, dictionary) => zlib.inflateRawSync(Buffer.from(b64.replace(/\n/g, ''), 'base64'), { dictionary });
+function keepBlobs(file, src, dictionary) {
   if (!fs.existsSync(file)) return src;
   const old = new Map();
-  for (const m of fs.readFileSync(file, 'utf8').matchAll(BLOB)) old.set(m[1], m[2]);
+  const previous = fs.readFileSync(file, 'utf8');
+  if (dictionary && !previous.includes('const layoutDictionary = ' + JSON.stringify(dictionary.toString()))) return src;
+  for (const m of previous.matchAll(BLOB)) old.set(m[1], m[2]);
   return src.replace(BLOB, (all, key, b64) => {
     const prev = old.get(key);
-    return prev && prev !== b64 && inflate(prev).equals(inflate(b64)) ? `${key}\`\n${prev}\`` : all;
+    return prev && prev !== b64 && inflate(prev, dictionary).equals(inflate(b64, dictionary)) ? `${key}\`\n${prev}\`` : all;
   });
 }
 
@@ -316,7 +233,7 @@ function generate(target) {
   const families = new Map();
   const names = new Map();
   const index = [];
-  let keyframes = 0, raw = 0, packed = 0;
+  let raw = 0, packed = 0;
   const started = Date.now();
   for (const ic of icons) {
     const { def, base } = ic;
@@ -324,8 +241,8 @@ function generate(target) {
     const go = goName(def.name);
     if (names.has(go)) throw new Error(`Go name ${go} of ${def.name} collides with ${names.get(go)}`);
     names.set(go, def.name);
-    const data = build(ic);
-    keyframes += data.tracks.reduce((s, t) => s + t.keys.length, 0);
+    renderInner(def);
+    const data = inferBindings(def, target, frame);
     if (!families.has(base.name)) families.set(base.name, { base, members: [] });
     families.get(base.name).members.push({ ic, go, data });
     const zh = ic.badge ? `${base.zh}·${ic.badge.zh}` : base.zh;
@@ -335,24 +252,29 @@ function generate(target) {
   // The package goes in kubai/: every icon function in icons_gen.go, the release and categories in version_gen.go. The registry goes in all/.
   const pkgDir = path.join(outDir, 'kubai');
   const header = `// Code generated by packages/go/generate.mjs from kubai-icons ${pkg.version}; DO NOT EDIT.\n\npackage kubai\n\n`;
+  const native = programs(outDir, upstream, here, index.map(entry => entry.name));
+  const dictionary = layoutDictionary(families);
   const chunks = [];
   for (const [name, fam] of families) {
     const fv = 'f' + goName(name);
-    const json = JSON.stringify(Object.fromEntries(fam.members.map(({ ic, data }) => [ic.def.name, { tone: ic.def.tone || '', tap: Boolean(ic.base.tap), templates: data.templates, tracks: data.tracks }])));
-    const blob = zlib.deflateRawSync(Buffer.from(json), { level: 9 });
+    const json = JSON.stringify(Object.fromEntries(fam.members.map(({ ic, data }) => [ic.def.name, { tone: ic.def.tone || '', tap: Boolean(ic.base.tap), layout: data }])));
+    const blob = zlib.deflateRawSync(Buffer.from(json), { level: 9, dictionary });
     raw += json.length;
     packed += blob.length;
     let src = '';
     for (const { ic, go } of fam.members) {
       const label = ic.badge ? `${name} icon with ${ic.badge === slash ? 'a slash across it' : `the ${ic.badge.name} badge`}` : `${name} icon`;
-      src += `// ${go} is the ${label}: "${ic.def.name}", in the ${fam.base.category} category.${fam.base.tap ? ' A click toggles it; see Options.Active.' : ''}\nfunc ${go}() *Icon {\n\treturn ${fv}.icon(${fv}Data, ${JSON.stringify(ic.def.name)})\n}\n\n`;
+      const ref = `${fv}.icon(${fv}Data, ${JSON.stringify(ic.def.name)})`;
+      const call = `${ref}.bindMotion(movo.${native.symbols.get(ic.def.name)})`;
+      src += `// ${go} is the ${label}: "${ic.def.name}", in the ${fam.base.category} category.${fam.base.tap ? ' A click toggles it; see Options.Active.' : ''}\nfunc ${go}() *Icon {\n\treturn ${call}\n}\n\n`;
     }
     src += `var ${fv} family\n\nconst ${fv}Data = ${goBlob(blob)}\n`;
     chunks.push(src);
   }
 
   const want = new Map();
-  want.set(path.join(pkgDir, 'icons_gen.go'), header + chunks.join('\n'));
+  want.set(path.join(outDir, "internal/motiondata/icons_gen.go"), native.code);
+  want.set(path.join(pkgDir, 'icons_gen.go'), header + (chunks.some(c => c.includes('.bindMotion(')) ? 'import movo "' + module + '/internal/motiondata"\n\n' : '') + 'const layoutDictionary = ' + JSON.stringify(dictionary.toString()) + '\n\n' + chunks.join('\n'));
   const cats = Array.isArray(categories) ? categories : Object.keys(categories);
   const catalog = header + `// Version is the kubai-icons release the icons were generated from.\nconst Version = ${JSON.stringify(pkg.version)}\n\n// Count is the number of icons, composites included.\nconst Count = ${index.length}\n\n// Categories lists the categories icons belong to, in upstream's order.\nvar Categories = []string{${cats.map((c) => JSON.stringify(typeof c === 'string' ? c : c.id)).join(', ')}}\n`;
   if (!only) want.set(path.join(pkgDir, 'version_gen.go'), catalog);
@@ -371,7 +293,7 @@ function generate(target) {
     });
     for (const [file, src] of flat) want.set(file, src);
   }
-  for (const [file, src] of want) want.set(file, keepBlobs(file, src));
+  for (const [file, src] of want) want.set(file, keepBlobs(file, src, file === path.join(pkgDir, 'icons_gen.go') ? dictionary : undefined));
   if (check) {
     const stale = [];
     for (const [file, src] of want) if (!fs.existsSync(file) || fs.readFileSync(file, 'utf8') !== src) stale.push(path.relative(upstream, file));
@@ -380,8 +302,81 @@ function generate(target) {
   } else {
     for (const [file, src] of want) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, src); }
     if (unmasked.size) console.log(`${target}: drawn without their masks, which have no clip path: ${[...unmasked].join(', ')}`);
-    console.log(`${target}: ${index.length} icons in ${families.size} families, ${keyframes} keyframes, ${(raw / 1e6).toFixed(1)} MB of data packed into ${(packed / 1e6).toFixed(2)} MB, in ${((Date.now() - started) / 1000).toFixed(1)}s.`);
+    console.log(`${target}: ${index.length} icons in ${families.size} families, ${(raw / 1e6).toFixed(1)} MB of data packed into ${(packed / 1e6).toFixed(2)} MB, in ${((Date.now() - started) / 1000).toFixed(1)}s.`);
   }
 }
 
-for (const t of targetNames) generate(t);
+// Rebuild native layers independently from captured Web attributes, without
+// consulting the generated layout or any Movo motion program.
+async function projectWeb(file) {
+  const defs = new Map(icons.map(({def}) => [def.name, def]));
+  for await (const line of createInterface({ input: fs.createReadStream(file) })) {
+    const { svg, ...row } = JSON.parse(line);
+    if (!(only ?? selected).has(row.n)) continue;
+    const fields = new Map();
+    walk(parse(svg), el => fields.set(el.getAttribute('data-n'), el.attrs));
+    const source = defs.get(row.n);
+    let captured = true;
+    const def = { ...source, draw(p, elements, inst) {
+      // Subsequent calls are the renderer's own outline classification probes.
+      if (!captured) return source.draw(p, elements, inst);
+      captured = false;
+      globalThis[PHASE] = undefined;
+      source.draw(p, elements, inst);
+      for (const [id, el] of Object.entries(elements)) {
+        const attrs = fields.get(id);
+        if (!attrs) throw Error(row.n + ': missing Web element ' + id);
+        for (const key of geometry) {
+          if (!el.attrs.has(key) && key !== 'transform') continue;
+          if (attrs.has(key)) el.setAttribute(key, attrs.get(key));
+          else el.removeAttribute(key);
+        }
+      }
+    }};
+    console.log(JSON.stringify({ ...row, markup: frame(def, 0, false, false) }));
+  }
+}
+
+for (const t of targetNames) {
+  if (args.includes('--audit-motion')) {
+    ({ glyphText, clipMasks } = TARGETS[t]);
+    for (const {def} of icons) {
+      if (only && !only.has(def.name)) continue;
+      // Classify outlines once without an animation phase, like Web initialization.
+      renderInner(def);
+      const layout = inferBindings(def, t, frame);
+      // Reproduce the controller's interpolation order, including reversal.
+      // Interpolating rest -> hover at 1-u can round differently at half steps.
+      const poses = [];
+      let current = def.target(false, {});
+      const segment = (hover, active, points) => {
+        const from = current, to = def.target(hover, active === undefined ? {} : { active });
+        for (const u of points) {
+          current = interp(from, to, u);
+          let initial = true;
+          const source = { ...def, draw(p, elements, inst) {
+            // Only override the live pose. Leave outline probes alone.
+            if (!initial) return def.draw(p, elements, inst);
+            initial = false;
+            globalThis[PHASE] = { out: !hover, e: u };
+            try { return def.draw(current, elements, inst); }
+            finally { globalThis[PHASE] = undefined; }
+          }};
+          const markup = frame(source, hover ? u : 1 - u, !!active, !hover);
+          poses.push({ hover, active, u, hash: createHash('sha256').update(markup).digest('hex') });
+        }
+      };
+      const sweep = [0, .187, .463, .715, 1];
+      segment(true, undefined, sweep);
+      segment(false, undefined, sweep);
+      segment(true, undefined, [.358]);
+      segment(false, def.tap || undefined, [.213]);
+      segment(true, def.tap ? false : undefined, [.631, 1]);
+      console.log(JSON.stringify({ icon: def.name, layout, poses }));
+    }
+  } else if (args.includes('--motion-web')) {
+    if (targetNames.length !== 1) throw Error('Select one --target for Web projection');
+    ({ glyphText, clipMasks } = TARGETS[t]);
+    await projectWeb(opt('motion-web'));
+  } else generate(t);
+}

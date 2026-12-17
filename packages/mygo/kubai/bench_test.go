@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// BenchmarkFrame measures a frame the cache does not hold, what each frame of a moving icon costs: interpolating its keyframes, writing the markup and parsing it.
+// BenchmarkFrame measures a frame the cache does not hold, including fresh pose construction, projection and parsing.
 func BenchmarkFrame(b *testing.B) {
 	for _, ic := range []*Icon{Folder(), BellX(), Calendar()} {
 		b.Run(ic.Name(), func(b *testing.B) {

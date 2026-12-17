@@ -3,9 +3,7 @@
 package kubai
 
 import (
-	"fmt"
 	"math"
-	"regexp"
 	"strconv"
 	"strings"
 )
@@ -29,11 +27,13 @@ func parseHex(h string) rgb {
 }
 
 func (c rgb) hex() string {
-	var b [3]uint8
+	const digits = "0123456789ABCDEF"
+	b := [7]byte{'#'}
 	for i, v := range c {
-		b[i] = uint8(math.Max(0, math.Min(255, math.Round(v))))
+		n := uint8(math.Max(0, math.Min(255, math.Round(v))))
+		b[1+2*i], b[2+2*i] = digits[n>>4], digits[n&15]
 	}
-	return fmt.Sprintf("#%02X%02X%02X", b[0], b[1], b[2])
+	return string(b[:])
 }
 
 // tint moves the reference colour src to the accent sel.
@@ -83,42 +83,66 @@ func newPaint(a rgb, soft bool, badge string) paint {
 	return paint{c: a, e: a, badge: badge}
 }
 
-var (
-	tintToken = regexp.MustCompile(`\{t(#[0-9A-Fa-f]{6})(?:b(#[0-9A-Fa-f]{6})|([ce]))\}`)
-	pureToken = regexp.MustCompile(`\{p(#[0-9A-Fa-f]{6})\}`)
-)
-
 // fill resolves the colour tokens of generated markup, as upstream's fillTemplate does: {t<src>c} and {t<src>e} tint a reference colour to the fill or the edge accent, {t<src>b<ink>} to a badge's ink, {p<base>} is the light top of a pure gradient, {w} the white of marks and {S} the shadow.
 func (p paint) fill(s string) string {
 	if !strings.Contains(s, "{") {
 		return s
 	}
-	s = tintToken.ReplaceAllStringFunc(s, func(m string) string {
-		g := tintToken.FindStringSubmatch(m)
+	// All tokens are emitted by the trusted renderer. Scan once and
+	// write directly into the final buffer, including repeated colors.
+	var out strings.Builder
+	out.Grow(len(s))
+	for {
+		before, rest, ok := strings.Cut(s, "{")
+		out.WriteString(before)
+		if !ok {
+			return out.String()
+		}
+		token, tail, closed := strings.Cut(rest, "}")
+		if !closed {
+			panic("unterminated paint token")
+		}
+		s = tail
 		switch {
-		case g[2] != "":
-			ink := g[2]
-			if p.badge != "" {
-				ink = p.badge
+		case token == "w":
+			if p.deep {
+				out.WriteString(tint("#2F6FE0", p.e))
+			} else {
+				out.WriteString("#FFFFFF")
 			}
-			return tint(g[1], parseHex(ink))
-		case g[3] == "e":
-			return tint(g[1], p.e)
+		case token == "S":
+			out.WriteString(tint("#8AB6FF", p.c))
+		case len(token) == 11 && strings.HasPrefix(token, "p{t") && strings.HasPrefix(s, "}"):
+			ink := p.c
+			if token[10] == 'e' {
+				ink = p.e
+			}
+			base := tint(token[3:10], ink)
+			if p.deep {
+				base = soften(parseHex(base), 0.72).hex()
+			}
+			out.WriteString(base)
+			s = s[1:]
+		case len(token) == 8 && token[0] == 'p':
+			if p.deep {
+				out.WriteString(soften(parseHex(token[1:]), 0.72).hex())
+			} else {
+				out.WriteString(token[1:])
+			}
+		case len(token) == 9 && token[0] == 't':
+			ink := p.c
+			if token[8] == 'e' {
+				ink = p.e
+			}
+			out.WriteString(tint(token[1:8], ink))
+		case len(token) == 16 && token[0] == 't' && token[8] == 'b':
+			ink := p.badge
+			if ink == "" {
+				ink = token[9:]
+			}
+			out.WriteString(tint(token[1:8], parseHex(ink)))
 		default:
-			return tint(g[1], p.c)
+			panic("invalid paint token: " + token)
 		}
-	})
-	s = pureToken.ReplaceAllStringFunc(s, func(m string) string {
-		base := m[2:9]
-		if p.deep {
-			return soften(parseHex(base), 0.72).hex()
-		}
-		return base
-	})
-	white := "#FFFFFF"
-	if p.deep {
-		white = tint("#2F6FE0", p.e)
 	}
-	s = strings.ReplaceAll(s, "{w}", white)
-	return strings.ReplaceAll(s, "{S}", tint("#8AB6FF", p.c))
 }

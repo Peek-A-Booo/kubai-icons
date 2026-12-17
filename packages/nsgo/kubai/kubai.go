@@ -7,7 +7,7 @@
 //		core.Text{Content: "Documents"},
 //	}}
 //
-// The icons are generated from kubai087/kubai-icons (MIT) by packages/go/generate.mjs, which renders every icon with the library's own code at keyframes along its motion; the runtime interpolates between them. NSGo draws SVG without masks or filters, so the generator turns the masks into clip paths and the highlight into bands cut to shape, and the view stacks the icon's layers, casting the drop shadow of each part that casts it on the web with a drop-shadow filter. Unused icons are left out of the executable.
+// The icons are generated from kubai087/kubai-icons (MIT) by packages/go/generate.mjs, which compiles per-icon Movo programs and native layer layouts. NSGo draws SVG without masks or filters, so the generator turns the masks into clip paths and the highlight into bands cut to shape, and the view stacks the icon's layers, casting the drop shadow of each part that casts it on the web with a drop-shadow filter. Unused icons are left out of the executable.
 package kubai
 
 import (
@@ -58,20 +58,16 @@ type Options struct {
 // Motion is upstream's: 460 ms on cubic-bezier(.22, 1, .36, 1).
 const Motion = 460 * time.Millisecond
 
-var ease = cubicBezier(0.22, 1, 0.36, 1)
-
 // Icon is one icon. Icon functions return the same *Icon each time; it is safe to use from any goroutine.
 type Icon struct {
-	name      string
-	tone      string
-	tap       bool
-	templates []template
-	tracks    []track
+	binding motionBinding
+	name    string
+	tone    string
+	tap     bool
 
 	mu         sync.Mutex
 	cache      map[frameKey]*core.SVG
 	layerCache map[frameKey][]*core.SVG
-	fills      map[fillKey]*template
 }
 
 // Name is the icon's upstream id, such as "folder-plus".
@@ -95,9 +91,6 @@ const (
 
 const svgHead = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-2.5 -5.5 36 36" width="36" height="36" fill="none">`
 
-// motionSteps is how many steps a motion's frames take from rest to the end of the hover: under a pixel apart even at 112 points, and few enough that a motion playing again finds the frames it parsed the time before.
-const motionSteps = 64
-
 type frameKey struct {
 	p    paint
 	v, a uint16
@@ -105,7 +98,7 @@ type frameKey struct {
 }
 
 // The cache holds the poses icons rest in and those passed through recently; it is cleared when it grows past this many.
-const cacheMax = 256
+const cacheMax = 8
 
 func newFrameKey(p paint, v, a float64, out bool) frameKey {
 	return frameKey{p: p, v: uint16(v*1024 + 0.5), a: uint16(a*1024 + 0.5), out: out}
@@ -152,7 +145,7 @@ func (ic *Icon) layer(p paint, v, a float64, out bool, i int) *core.SVG {
 				ls[j] = empty()
 				continue
 			}
-			ls[j] = core.MustParseSVG([]byte(svgHead + defs + l.body + "</svg>"))
+			ls[j] = core.MustParseSVG(layerDocument(defs, l.body))
 		}
 		ic.mu.Lock()
 		if ic.layerCache == nil || len(ic.layerCache) >= cacheMax {
@@ -169,60 +162,7 @@ func (ic *Icon) layer(p paint, v, a float64, out bool, i int) *core.SVG {
 
 // pose writes the markup of the pose k names, layer markers included.
 func (ic *Icon) pose(p paint, k frameKey) string {
-	v, a := float64(k.v)/1024, float64(k.a)/1024
-	ps := ic.track(v, 0, k.out)
-	if ic.tap && a > 0 {
-		pa := ic.track(v, 1, k.out)
-		switch {
-		case a >= 1:
-			ps = pa
-		case pa.t == ps.t:
-			ps = pose{t: ps.t, slots: lerp(ps.slots, pa.slots, a)}
-		case a >= 0.5:
-			ps = pa
-		}
-	}
-	return ic.filled(p, ps.t).render(ps.slots)
-}
-
-// filled returns template t with its colours resolved for p. Colour tokens sit wholly in the text between numbers, so each piece is filled on its own.
-func (ic *Icon) filled(p paint, t int) *template {
-	k := fillKey{p, t}
-	ic.mu.Lock()
-	defer ic.mu.Unlock()
-	if f := ic.fills[k]; f != nil {
-		return f
-	}
-	src := &ic.templates[t]
-	f := &template{Text: make([]string, len(src.Text)), Refs: src.Refs}
-	for i, s := range src.Text {
-		f.Text[i] = p.fill(s)
-	}
-	if ic.fills == nil || len(ic.fills) >= cacheMax {
-		ic.fills = make(map[fillKey]*template)
-	}
-	ic.fills[k] = f
-	return f
-}
-
-type fillKey struct {
-	p paint
-	t int
-}
-
-// track finds the track of the toggle state, preferring the one that plays back to rest when out, and returns its pose at v.
-func (ic *Icon) track(v float64, active float64, out bool) pose {
-	var pick *track
-	for i := range ic.tracks {
-		tr := &ic.tracks[i]
-		if tr.Active != (active >= 1) {
-			continue
-		}
-		if pick == nil || tr.Out == out {
-			pick = tr
-		}
-	}
-	return pick.at(v)
+	return p.fill(ic.projected(k))
 }
 
 func (ic *Icon) paint(o Options) paint {
@@ -278,34 +218,35 @@ func (ic *Icon) View(o Options) core.Node {
 		}
 		active := func() bool { return ic.tap && o.Active != nil && o.Active() }
 
-		// The pose shown: hover and toggle progress, in steps of motionSteps while they move, and whether the hover is on its way out.
+		// The pose shown: hover and toggle progress, at rest or with live layer markup, and whether the hover is on its way out.
 		type shown struct {
-			v, a float64
-			out  bool
+			markup string
+			v, a   float64
+			out    bool
 		}
 		pose := core.NewSignal(cx, shown{a: b2f(core.Untracked(cx, active))})
-		var hm, am motion
-		am = newMotion(pose.GetUntracked().a, cx.Now())
-		hm = newMotion(0, cx.Now())
+		var motionPlayer playback
 		var stop func()
 		var step func(at time.Time)
 		step = func(at time.Time) {
-			v, mv := hm.moving(at)
-			a, ma := am.moving(at)
-			if mv || ma {
-				v, a = quantize(v), quantize(a)
+			var markup string
+			if motionPlayer.running {
+				markup = motionPlayer.frame(at)
+			}
+			stop = nil
+			if motionPlayer.running {
+				pose.Set(shown{markup: markup})
 				stop = cx.RequestAnimationFrame(step)
 			} else {
-				stop = nil
+				// Reuse the toolkit's canonical endpoint layers, including pointer identity.
+				pose.Set(shown{v: b2f(motionPlayer.hover), a: b2f(motionPlayer.active), out: !motionPlayer.hover})
 			}
-			pose.Set(shown{v, a, hm.to == 0})
 		}
 		cx.Effect(func() {
-			h, act := b2f(hovered()), b2f(active())
+			h, act := hovered(), active()
 			now := cx.Now()
 			still := cx.Env().ReduceMotion()
-			hm.toward(h, now, still)
-			am.toward(act, now, still)
+			motionPlayer.input(ic, now, h, act, still)
 			// A frame this effect asked for is cancelled when it runs again, so it asks again.
 			if stop != nil {
 				stop()
@@ -317,16 +258,41 @@ func (ic *Icon) View(o Options) core.Node {
 		// The first pose is parsed before the view mounts: NSGo 0.6 mounts an icon with an SVGFunc as an empty view when no SVG has been parsed in the process yet.
 		core.Untracked(cx, func() *core.SVG {
 			s := pose.Get()
-			return ic.frame(ic.paint(o), s.v, s.a, s.out)
+			return ic.layer(ic.paint(o), s.v, s.a, s.out, 0)
 		})
 		// The icon is drawn as a stack of its layers, each in a view of its own, so that the canvas casts each shadowed layer's shadow over the layers below it, as upstream casts the shadow of each part it marks.
 		place := core.Style{Position: core.Absolute, Left: core.Pt(-pad * unit), Top: core.Pt(-pad * unit),
 			Width: core.Pt(box), Height: core.Pt(box), PointerEvents: core.PointerEventsNone}
+		// Resolve reactive colors once for all the layers of a frame.
+		var last string
+		var ink paint
+		var parsed []*core.SVG
+		motionLayer := func(markup string, p paint, i int) *core.SVG {
+			if markup != last || p != ink {
+				defs, parts := splitLayers(p.fill(markup))
+				parsed = make([]*core.SVG, len(parts))
+				for j, part := range parts {
+					if part.body == "" {
+						parsed[j] = empty()
+					} else {
+						parsed[j] = core.MustParseSVG(layerDocument(defs, part.body))
+					}
+				}
+				last, ink = markup, p
+			}
+			if i >= len(parsed) {
+				return empty()
+			}
+			return parsed[i]
+		}
 		layers := make([]core.Node, ic.layerCount())
 		for i := range layers {
 			v := core.SVGView{
 				SVGFunc: func() *core.SVG {
 					s := pose.Get()
+					if s.markup != "" {
+						return motionLayer(s.markup, ic.paint(o), i)
+					}
 					return ic.layer(ic.paint(o), s.v, s.a, s.out, i)
 				},
 				Style: place,
@@ -354,62 +320,11 @@ func (ic *Icon) View(o Options) core.Node {
 	})
 }
 
-func quantize(x float64) float64 { return float64(int(x*motionSteps+0.5)) / motionSteps }
-
-// motion is a value going along Motion to 0 or 1, rest or the end of the hover. A new target on the way takes over from where the value is, over the whole curve.
-type motion struct {
-	from, to float64
-	start    time.Time
-}
-
-func newMotion(to float64, now time.Time) motion { return motion{from: to, to: to, start: now} }
-
-// toward heads for to from where the value is now; still, as when the system asks for less motion, puts it there at once.
-func (m *motion) toward(to float64, now time.Time, still bool) {
-	switch {
-	case still:
-		m.from, m.to, m.start = to, to, now
-	case to != m.to:
-		v, _ := m.moving(now)
-		m.from, m.to, m.start = v, to, now
-	}
-}
-
-// moving returns the value at now, and whether it is still on its way.
-func (m *motion) moving(now time.Time) (float64, bool) {
-	if m.from == m.to {
-		return m.to, false
-	}
-	t := float64(now.Sub(m.start)) / float64(Motion)
-	if t >= 1 {
-		return m.to, false
-	}
-	return m.from + (m.to-m.from)*ease(max(t, 0)), true
-}
-
-// cubicBezier returns CSS's cubic-bezier(x1, y1, x2, y2) timing function.
-func cubicBezier(x1, y1, x2, y2 float64) func(float64) float64 {
-	bez := func(t, p1, p2 float64) float64 {
-		u := 1 - t
-		return 3*u*u*t*p1 + 3*u*t*t*p2 + t*t*t
-	}
-	return func(x float64) float64 {
-		lo, hi := 0.0, 1.0
-		for range 40 {
-			mid := (lo + hi) / 2
-			if bez(mid, x1, x2) < x {
-				lo = mid
-			} else {
-				hi = mid
-			}
-		}
-		return bez((lo+hi)/2, y1, y2)
-	}
-}
-
 func b2f(b bool) float64 {
 	if b {
 		return 1
 	}
 	return 0
 }
+
+func (m *playback) frame(at time.Time) string { return m.sample(at, Motion, nil) }

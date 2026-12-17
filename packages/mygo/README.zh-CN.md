@@ -95,11 +95,11 @@ go run github.com/kubai087/kubai-icons/packages/mygo/examples/gallery@latest
 
 ## 实现原理
 
-上游图标是 JavaScript：每个图标声明自己的图层、静止和悬停两组目标参数，以及一个 `draw()`，根据两组参数之间插值出的数字重新计算几何形状。这里没有把近一千个 `draw()` 逐个翻译成 Go，而是由 [`packages/go/generate.mjs`](../go/generate.mjs) 沿着每段动画在关键帧处调用上游自己的渲染器，把生成的标记存成带数字槽位的模板。关键帧自适应放置：一个区间会不断二分，直到对其中的数字做线性插值与 `draw()` 实际结果的误差不超过 0.04 个画布单位（48 px 下约 0.06 px）。所以简单的平移只要 5 个关键帧，带阻尼的摇晃大约 40 个。摆动、脉冲这类上游只在进入时播放的动画，返回时另有一条轨道。
+[生成器](../go/generate.mjs) 用 [Movo v0.2.2](https://github.com/SoaringLabs/movo/releases/tag/v0.2.2) 将 Layered 图标编译为可按需链接的 Go 动画程序，并按图标家族压缩图层布局。每个视图单独管理播放状态，悬停中断后从上一帧继续。静态 SVG 与动画使用相同的程序。
 
 标记里没有滤镜，因为 MyGo 不画滤镜。上游投下阴影的每个部件各自成为一层（[`packages/go/layers.mjs`](../go/layers.mjs)），本包把一个姿态的各层依次画进同一张位图，这些层下面先画出各自的阴影，按上游的偏移和不透明度模糊。这样部件的阴影会落在先画的部件上，与网页版一致，满屏的图标每个仍只占一张纹理。图形顶边的内高光用遮罩裁成形状的白色细条绘制（[`packages/go/highlight.mjs`](../go/highlight.mjs)）。
 
-运行时，`View` 在绘制时按上游的曲线（460 ms，`cubic-bezier(.22, 1, .36, 1)`）推进进度，分 64 级，动画进行中只请求重绘（`Painter.AnimationFrame`）：图标播放时不会每帧重建整个视图，窗口里内容再多也一样；同一段动画再次播放时还能复用之前画好的位图。然后对槽位插值，用移植过来的上游配色推导算出颜色，再交给 MyGo 的 SVG 渲染器绘制。缓存未命中的一帧，生成加解析约 0.08 ms。
+播放时，`View` 使用 MyGo 的 `Motion` 时长和缓动曲线，通过 `Painter.AnimationFrame` 请求重绘。绘制预算用尽时，视图保留上一张位图并在下一帧重试。
 
 线性和双色两个包由 [`packages/go/flat.mjs`](../go/flat.mjs) 用另一种方式生成：保存每个图标的图形和本库定义的动效，运行时用移植到 Go 的动效代码（[`packages/go/flat`](../go/flat)）计算每一帧，所以弹簧、循环和依次开始的部件都与网页版一致。测试会在多个时间点把它们的姿态与本库自己的结果比较。
 
@@ -117,9 +117,10 @@ MyGo 的 SVG 渲染器不画滤镜，也不画文字，因此：
 
 | 路径 | 内容 |
 |---|---|
-| `kubai/` | 用户导入的包：运行时（`kubai.go`、`shadow.go`，以及从 [`packages/go/shared`](../go/shared) 复制来的 `data_gen.go` 和 `color_gen.go`，NSGo 包也使用这部分）和生成的图标（`icons_gen.go`）。 |
+| `kubai/` | 用户导入的包：运行时（`kubai.go`、`shadow.go`，以及从 [`packages/go/shared`](../go/shared) 复制来的 `movo_gen.go`、`data_gen.go` 和 `color_gen.go`，NSGo 包也使用这部分）和生成的图标（`icons_gen.go`）。 |
 | `all/` | 按名称列出全部分层图标，供图库和选择器使用。 |
 | `line/`、`duotone/` | 线性和双色图标（`icons_gen.go`）。 |
+| `internal/motiondata/` | 生成的分层图标动效程序。 |
 | `internal/flat/` | 它们的运行时，从 [`packages/go/flat`](../go/flat) 复制而来，旁边是 MyGo 的视图代码（`view.go`）。 |
 | `examples/gallery/` | 原生图库示例。 |
 | `gen/glyphs/` | 生成字形表 [`packages/go/glyphs.json`](../go/glyphs.json)。 |
