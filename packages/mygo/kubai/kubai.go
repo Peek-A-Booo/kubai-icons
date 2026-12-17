@@ -7,7 +7,7 @@
 //		ui.Text(c, "Documents")
 //	})
 //
-// The icons are generated from kubai087/kubai-icons (MIT) by packages/go/generate.mjs, which renders every icon with upstream's own code at keyframes along its motion. Unused icons are left out of the executable.
+// The icons are generated from kubai087/kubai-icons (MIT) by packages/go/generate.mjs, which compiles per-icon Movo programs and native layer layouts. Unused icons are left out of the executable.
 package kubai
 
 import (
@@ -59,17 +59,17 @@ var Motion = ui.Animation{Duration: 460 * time.Millisecond, Ease: ui.CubicBezier
 
 // Icon is one icon. Icon functions return the same *Icon each time; it is safe to use from any goroutine.
 type Icon struct {
-	name      string
-	tone      string
-	tap       bool
-	templates []template
-	tracks    []track
+	binding motionBinding
+	name    string
+	tone    string
+	tap     bool
 
-	mu      sync.Mutex
-	cache   map[frameKey]*ui.SVG
-	fills   map[fillKey]*template
-	bitmaps map[bitmapKey]*ui.Bitmap
-	last    *ui.Bitmap // the bitmap drawn last, shown while a new one waits for the budget
+	mu    sync.Mutex
+	cache map[frameKey]*ui.SVG
+
+	bitmaps    map[bitmapKey]*ui.Bitmap
+	restOnce   sync.Once
+	restLayout string
 }
 
 // Name is the icon's upstream id, such as "folder-plus".
@@ -124,20 +124,12 @@ func (ic *Icon) frame(p paint, v, a float64, out bool) *ui.SVG {
 
 // markup writes the markup of the pose k names, layer markers included.
 func (ic *Icon) markup(p paint, k frameKey) string {
-	v, a := float64(k.v)/1024, float64(k.a)/1024
-	ps := ic.pose(v, 0, k.out)
-	if ic.tap && a > 0 {
-		pa := ic.pose(v, 1, k.out)
-		switch {
-		case a >= 1:
-			ps = pa
-		case pa.t == ps.t:
-			ps = pose{t: ps.t, slots: lerp(ps.slots, pa.slots, a)}
-		case a >= 0.5:
-			ps = pa
-		}
+	// Recolouring a grid should not reload the motion program for every tile.
+	if k.v == 0 && k.a == 0 && !k.out {
+		ic.restOnce.Do(func() { ic.restLayout = ic.projected(k) })
+		return p.fill(ic.restLayout)
 	}
-	return ic.filled(p, ps.t).render(ps.slots)
+	return p.fill(ic.projected(k))
 }
 
 // A layerSVG is one layer of a pose (see layer), drawn on its own.
@@ -148,13 +140,17 @@ type layerSVG struct {
 
 // layers returns the non-empty layers of a pose, in drawing order, each a document with the pose's definitions.
 func (ic *Icon) layers(p paint, k frameKey) []layerSVG {
-	defs, ls := splitLayers(ic.markup(p, k))
+	return parseLayers(ic.markup(p, k))
+}
+
+func parseLayers(markup string) []layerSVG {
+	defs, ls := splitLayers(markup)
 	out := make([]layerSVG, 0, len(ls))
 	for _, l := range ls {
 		if l.body == "" {
 			continue
 		}
-		out = append(out, layerSVG{ui.MustParseSVG([]byte(svgHead + defs + l.body + "</svg>")), l.shadow})
+		out = append(out, layerSVG{ui.MustParseSVG(layerDocument(defs, l.body)), l.shadow})
 	}
 	return out
 }
@@ -165,15 +161,8 @@ type bitmapKey struct {
 	shadow bool
 }
 
-// bitmapMax bounds the bitmaps an icon keeps: those it rests in at the sizes and colours shown, and the frames of a motion, which come again when it plays again.
-const bitmapMax = 96
-
-// cached returns the bitmap of k if the icon keeps it.
-func (ic *Icon) cached(k bitmapKey) *ui.Bitmap {
-	ic.mu.Lock()
-	defer ic.mu.Unlock()
-	return ic.bitmaps[k]
-}
+// Bound the number of settled sizes and palettes retained per icon.
+const bitmapMax = 8
 
 // Drawing new bitmaps is the work a switch of colour, look or size brings to every icon on screen at once. budget spreads it over frames: once a frame spent budgetPerFrame on it, the icons still waiting show the bitmap they showed before, or nothing yet, and ask for the next frame, so that the switch shows at once and the icons follow within a few frames.
 var budget struct {
@@ -212,23 +201,8 @@ func (ic *Icon) bitmap(p paint, v, a float64, out bool, px int, shadow bool) *ui
 	if b != nil {
 		return b
 	}
-	var img *image.RGBA
-	if shadow {
-		// Upstream's shadow: the part's silhouette moved down 2 units and blurred by 2, in a light tint of the accent at 21% opacity.
-		u := float64(px) / side
-		c := parseHex(tint("#8AB6FF", p.c))
-		img = image.NewRGBA(image.Rect(0, 0, px, px))
-		for _, l := range ic.layers(p, k.frameKey) {
-			li := l.svg.Image(px, px, nil)
-			if l.shadow {
-				shadowOnto(img, li, c, 2*u, 2*u, 0.21)
-			}
-			over(img, li)
-		}
-	} else {
-		img = ic.frame(p, v, a, out).Image(px, px, nil)
-	}
-	b = ui.NewBitmap(img)
+	b = raster(p, px, shadow, func() []layerSVG { return ic.layers(p, k.frameKey) }, func() *ui.SVG { return ic.frame(p, v, a, out) })
+
 	ic.mu.Lock()
 	if ic.bitmaps == nil || len(ic.bitmaps) >= bitmapMax {
 		ic.bitmaps = make(map[bitmapKey]*ui.Bitmap)
@@ -236,46 +210,6 @@ func (ic *Icon) bitmap(p paint, v, a float64, out bool, px int, shadow bool) *ui
 	ic.bitmaps[k] = b
 	ic.mu.Unlock()
 	return b
-}
-
-// filled returns template t with its colours resolved for p. Colour tokens sit wholly in the text between numbers, so each piece is filled on its own.
-func (ic *Icon) filled(p paint, t int) *template {
-	k := fillKey{p, t}
-	ic.mu.Lock()
-	defer ic.mu.Unlock()
-	if f := ic.fills[k]; f != nil {
-		return f
-	}
-	src := &ic.templates[t]
-	f := &template{Text: make([]string, len(src.Text)), Refs: src.Refs}
-	for i, s := range src.Text {
-		f.Text[i] = p.fill(s)
-	}
-	if ic.fills == nil || len(ic.fills) >= cacheMax {
-		ic.fills = make(map[fillKey]*template)
-	}
-	ic.fills[k] = f
-	return f
-}
-
-type fillKey struct {
-	p paint
-	t int
-}
-
-// pose finds the track of the toggle state, preferring the one that plays back to rest when out.
-func (ic *Icon) pose(v float64, active float64, out bool) pose {
-	var pick *track
-	for i := range ic.tracks {
-		tr := &ic.tracks[i]
-		if tr.Active != (active >= 1) {
-			continue
-		}
-		if pick == nil || tr.Out == out {
-			pick = tr
-		}
-	}
-	return pick.at(v)
 }
 
 func (ic *Icon) paint(o Options) paint {
@@ -320,109 +254,103 @@ func (ic *Icon) View(c *ui.Context, o Options) ui.Element {
 	}
 	hovered := o.Hovered || (!o.Still && box.Hovered())
 	now, still := c.Now(), c.Preferences().ReduceMotion
-	v := ui.Local(box, "kubai.hover", func() motion { return newMotion(b2f(hovered), now) })
-	v.toward(b2f(hovered), now, still)
-	var a *motion
-	if ic.tap {
-		a = ui.Local(box, "kubai.active", func() motion { return newMotion(b2f(o.Active), now) })
-		a.toward(b2f(o.Active), now, still)
+	state := ui.Local(box, "kubai.movo", func() motionView { return motionView{} })
+	if state.icon != ic {
+		*state = motionView{}
 	}
-	return box.Draw(ic.painter(ic.paint(o), v, a, !hovered, !o.NoShadow))
+	state.input(ic, now, hovered, o.Active, still)
+	state.inactive = !c.WindowActive()
+	return box.Draw(state.painter(ic.paint(o), !o.NoShadow))
 }
 
-// motionSteps is how many steps a motion's frames take from rest to the end of the hover: under a pixel apart even at 112 DIPs, and few enough for an icon's bitmaps to hold every step of the frames a motion shows (bitmapMax).
-const motionSteps = 64
+func (ic *Icon) String() string { return "kubai." + strconv.Quote(ic.name) }
 
-// motion is a value going along Motion to 0 or 1, rest or the end of the hover, which the painter reads at the time of the frame it paints. A moving icon so asks only to be painted again (Painter.AnimationFrame), not for the view to be built again as an animated value of the view does: an icon playing costs a frame of its own drawing, however much else the window holds. A new target on the way takes over from where the value is, over the whole curve, as ui.Element.AnimateTo does.
-type motion struct {
-	from, to float64
-	start    time.Time
+func raster(p paint, px int, shadow bool, layers func() []layerSVG, plain func() *ui.SVG) *ui.Bitmap {
+	var img *image.RGBA
+	if shadow {
+		// Upstream's shadow: the part's silhouette moved down 2 units and blurred by 2, in a light tint of the accent at 21% opacity.
+		u := float64(px) / side
+		c := parseHex(tint("#8AB6FF", p.c))
+		img = image.NewRGBA(image.Rect(0, 0, px, px))
+		for _, l := range layers() {
+			li := l.svg.Image(px, px, nil)
+			if l.shadow {
+				shadowOnto(img, li, c, 2*u, 2*u, 0.21)
+			}
+			over(img, li)
+		}
+	} else {
+		img = plain().Image(px, px, nil)
+	}
+	return ui.NewBitmap(img)
 }
 
-func newMotion(to float32, now time.Time) motion {
-	return motion{from: float64(to), to: float64(to), start: now}
+// Retain only the last moving bitmap per view. Two interrupted poses can have the
+// same progress but different geometry, so the old progress cache is unsafe.
+type motionView struct {
+	playback
+	key        bitmapKey
+	lastMarkup string
+	inactive   bool
+	bitmap     *ui.Bitmap
 }
 
-// toward heads for to from where the value is now; still, as when the system asks for less motion, puts it there at once.
-func (m *motion) toward(to float32, now time.Time, still bool) {
-	switch t := float64(to); {
-	case still:
-		m.from, m.to, m.start = t, t, now
-	case t != m.to:
-		m.from, m.to, m.start = m.at(now), t, now
+func (m *motionView) painter(p paint, shadow bool) func(*ui.Painter, ui.Rect) {
+	return func(pt *ui.Painter, r ui.Rect) {
+		unit := r.W / canvas
+		full := side * unit
+		px := int(math.Ceil(float64(full * pt.Scale())))
+		key := bitmapKey{frameKey: frameKey{p: p}, px: px, shadow: shadow}
+		dst := ui.Rect{X: r.X - pad*unit, Y: r.Y - pad*unit, W: full, H: full}
+		// Only the initial rest pose is independent of playback history.
+		// A remounted gallery tile can reuse it even under drawing pressure.
+		rest := m.icon != nil && m.player == nil && !m.running && !m.hover && !m.active && m.markup == ""
+		if rest {
+			m.icon.mu.Lock()
+			cached := m.icon.bitmaps[key]
+			m.icon.mu.Unlock()
+			if cached != nil {
+				m.bitmap, m.key, m.lastMarkup = cached, key, ""
+				pt.Image(cached, dst, ui.Contain)
+				return
+			}
+		}
+		// Inactive windows can suspend frame callbacks. A style change made
+		// through accessibility must not leave the old palette on screen.
+		stale := m.bitmap == nil || m.key != key
+		if (m.running || m.markup == "" || stale) && !(m.inactive && stale) && overBudget() {
+			if m.bitmap != nil {
+				pt.Image(m.bitmap, dst, ui.Contain)
+			}
+			pt.AnimationFrame()
+			return
+		}
+		start := time.Now()
+		if rest {
+			m.bitmap = m.icon.bitmap(p, 0, 0, false, px, shadow)
+			m.key, m.lastMarkup = key, ""
+			spend(time.Since(start))
+			pt.Image(m.bitmap, dst, ui.Contain)
+			return
+		}
+		markup := m.frame(pt.Now())
+		if m.running {
+			pt.AnimationFrame()
+		}
+		if m.bitmap == nil || m.key != key || m.lastMarkup != markup {
+			painted := p.fill(markup)
+			m.bitmap = raster(p, px, shadow, func() []layerSVG { return parseLayers(painted) }, func() *ui.SVG { return ui.MustParseSVG([]byte(svgHead + whole(painted) + "</svg>")) })
+			m.key, m.lastMarkup = key, markup
+			spend(time.Since(start))
+		}
+		pt.Image(m.bitmap, dst, ui.Contain)
 	}
 }
 
-// at returns the value at now, and moving whether it is still on its way.
-func (m *motion) at(now time.Time) float64 {
-	v, _ := m.moving(now)
-	return v
-}
-
-func (m *motion) moving(now time.Time) (float64, bool) {
-	if m.from == m.to || Motion.Duration <= 0 {
-		return m.to, false
-	}
-	t := float32(now.Sub(m.start)) / float32(Motion.Duration)
-	if t >= 1 {
-		return m.to, false
-	}
+func (m *playback) frame(at time.Time) string {
 	ease := Motion.Ease
 	if ease == nil {
 		ease = ui.EaseOut
 	}
-	return m.from + (m.to-m.from)*float64(ease(max(t, 0))), true
+	return m.sample(at, Motion.Duration, ease)
 }
-
-// painter draws the icon's bitmap over the box it is given, the padded square round it where the shadow falls, at the display's resolution.
-func (ic *Icon) painter(p paint, hover, active *motion, out, shadow bool) func(*ui.Painter, ui.Rect) {
-	return func(pt *ui.Painter, r ui.Rect) {
-		now := pt.Now()
-		v, moving := hover.moving(now)
-		a := 0.0
-		if active != nil {
-			var on bool
-			a, on = active.moving(now)
-			moving = moving || on
-		}
-		if moving {
-			pt.AnimationFrame()
-			// The frames of a motion come in steps of motionSteps, so that a motion playing again finds the bitmaps it drew the time before.
-			v, a = math.Round(v*motionSteps)/motionSteps, math.Round(a*motionSteps)/motionSteps
-		}
-		unit := r.W / canvas
-		full := side * unit
-		px := int(math.Ceil(float64(full * pt.Scale())))
-		dst := ui.Rect{X: r.X - pad*unit, Y: r.Y - pad*unit, W: full, H: full}
-		b := ic.cached(bitmapKey{newFrameKey(p, v, a, out), px, shadow})
-		if b == nil {
-			if overBudget() {
-				ic.mu.Lock()
-				last := ic.last
-				ic.mu.Unlock()
-				if last != nil {
-					pt.Image(last, dst, ui.Contain)
-				}
-				pt.After(time.Millisecond)
-				return
-			}
-			start := time.Now()
-			b = ic.bitmap(p, v, a, out, px, shadow)
-			spend(time.Since(start))
-		}
-		ic.mu.Lock()
-		ic.last = b
-		ic.mu.Unlock()
-		pt.Image(b, dst, ui.Contain)
-	}
-}
-
-func b2f(b bool) float32 {
-	if b {
-		return 1
-	}
-	return 0
-}
-
-// String returns the icon's name.
-func (ic *Icon) String() string { return "kubai." + strconv.Quote(ic.name) }

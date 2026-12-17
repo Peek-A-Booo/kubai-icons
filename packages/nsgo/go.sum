@@ -1,3 +1,5 @@
+github.com/SoaringLabs/movo v0.2.2 h1:JRj+CKcQ7QuG87tbtctLNkko6Gkfozv+1xf20BKirxM=
+github.com/SoaringLabs/movo v0.2.2/go.mod h1:89KOQ/80tCQmRIWHQv4Ncm+m6CORP68cJeP1XJWf3aE=
 github.com/clipperhouse/displaywidth v0.11.0 h1:lBc6kY44VFw+TDx4I8opi/EtL9m20WSEFgwIwO+UVM8=
 github.com/clipperhouse/displaywidth v0.11.0/go.mod h1:bkrFNkf81G8HyVqmKGxsPufD3JhNl3dSqnGhOoSD/o0=
 github.com/clipperhouse/uax29/v2 v2.7.0 h1:+gs4oBZ2gPfVrKPthwbMzWZDaAFPGYK72F0NJv2v7Vk=

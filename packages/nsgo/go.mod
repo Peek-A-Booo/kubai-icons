@@ -2,7 +2,10 @@ module github.com/kubai087/kubai-icons/packages/nsgo
 
 go 1.27.5
 
-require github.com/nsgo-dev/nsgo v0.6.0
+require (
+	github.com/SoaringLabs/movo v0.2.2
+	github.com/nsgo-dev/nsgo v0.6.0
+)
 
 require (
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect

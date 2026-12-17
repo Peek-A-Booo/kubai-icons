@@ -220,3 +220,31 @@ func TestHighlight(t *testing.T) {
 		t.Fatalf("%d of %d icons have the highlight", lit, len(all.Entries))
 	}
 }
+
+func TestLayeredHover(t *testing.T) {
+	kubai.NoBudget(t)
+	for _, still := range []bool{false, true} {
+		builds := 0
+		tt := ui.NewTesterWith(func(c *ui.Context) {
+			builds++
+			ui.Box(c).Padding(16).Children(func() { kubai.BellPlus().View(c, kubai.Options{Size: 48, Variant: kubai.Soft, SemanticBadge: true}) })
+		}, 80, 80, ui.TesterOptions{Preferences: ui.Preferences{ReduceMotion: still}})
+		rest := tt.Image()
+		tt.Move(40, 40)
+		builds = 0
+		tt.Advance(kubai.Motion.Duration / 3)
+		mid := tt.Image()
+		if same(rest, mid) {
+			t.Fatal("no hover")
+		}
+		tt.Advance(kubai.Motion.Duration)
+		if same(mid, tt.Image()) != still || tt.FramePending() || builds > 1 {
+			t.Fatal("timing or scheduling", still, builds)
+		}
+		tt.Move(1, 1)
+		tt.Advance(kubai.Motion.Duration)
+		if !same(rest, tt.Image()) {
+			t.Fatal("did not restore")
+		}
+	}
+}

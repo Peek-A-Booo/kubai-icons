@@ -84,7 +84,7 @@ go run github.com/kubai087/kubai-icons/packages/nsgo/examples/gallery@latest
 
 ## 实现原理
 
-图标数据由 [`packages/go/generate.mjs`](../go/generate.mjs) 生成：用本库自己的代码沿动效在关键帧处渲染每个图标，关键帧的位置保证帧间线性插值与实际动效的误差不超过 0.04 个画布单位，结果存成带数字槽位的模板。运行时，视图按本库的曲线（460 ms，`cubic-bezier(.22, 1, .36, 1)`）分 64 级推进进度，对槽位插值，算出颜色，再通过 `SVGView` 交给 NSGo 的 SVG 渲染器。
+[生成器](../go/generate.mjs) 用 [Movo v0.2.2](https://github.com/SoaringLabs/movo/releases/tag/v0.2.2) 将 Layered 图标编译为可按需链接的 Go 动画程序，并按图标家族压缩图层布局。每个视图单独管理播放状态，悬停中断后从上一帧继续。静态 SVG 与动画使用相同的程序。
 
 线性和双色两个包由 [`packages/go/flat.mjs`](../go/flat.mjs) 用另一种方式生成：保存每个图标的图形和本库定义的动效，运行时用移植到 Go 的动效代码（[`packages/go/flat`](../go/flat)）计算每一帧，所以弹簧、循环和依次开始的部件都与网页版一致。测试会在多个时间点把它们的姿态与本库自己的结果比较。
 

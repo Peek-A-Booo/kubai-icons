@@ -3,6 +3,7 @@ module github.com/kubai087/kubai-icons/packages/mygo
 go 1.27.3
 
 require (
+	github.com/SoaringLabs/movo v0.2.2
 	github.com/egoist/mygo v0.8.3
 	golang.org/x/image v0.46.0
 )

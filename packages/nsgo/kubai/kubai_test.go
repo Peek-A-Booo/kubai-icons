@@ -222,3 +222,27 @@ func TestHighlight(t *testing.T) {
 		t.Fatalf("%d of %d icons have the highlight", lit, len(all.Entries))
 	}
 }
+
+func TestLayeredHover(t *testing.T) {
+	for _, still := range []bool{false, true} {
+		app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+			return kubai.BellPlus().View(kubai.Options{Size: 48, TestID: "icon", Variant: kubai.Soft, SemanticBadge: true})
+		}, nsgotest.Size(80, 80), nsgotest.Environment(core.Environment{ReduceMotion: still}))
+		rest := drawing(app)
+		app.Hover("id:icon")
+		app.Advance(kubai.Motion / 3)
+		mid := drawing(app)
+		if mid == rest {
+			t.Fatal("no hover")
+		}
+		app.Advance(kubai.Motion)
+		if (mid == drawing(app)) != still {
+			t.Fatal("reduced motion", still)
+		}
+		app.HoverOut()
+		app.Advance(kubai.Motion)
+		if drawing(app) != rest {
+			t.Fatal("did not restore")
+		}
+	}
+}
